@@ -76,5 +76,5 @@ func (s *Server) deleteUser(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	s.deleteRow(w, r, `DELETE FROM users WHERE id = $1`, id)
+	s.deleteRow(w, r, `DELETE FROM users WHERE id = $1`, false, id)
 }
