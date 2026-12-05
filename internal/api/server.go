@@ -13,14 +13,16 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/redis/go-redis/v9"
 )
 
 type Server struct {
-	db *pgxpool.Pool
+	db    *pgxpool.Pool
+	redis *redis.Client
 }
 
-func New(db *pgxpool.Pool) *Server {
-	return &Server{db: db}
+func New(db *pgxpool.Pool, cache *redis.Client) *Server {
+	return &Server{db: db, redis: cache}
 }
 
 // Routes регистрирует все руты. Формат "МЕТОД /путь/{параметр}" поддерживается в Go 1.22+.
@@ -38,6 +40,7 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("GET /users/{id}/bookings", s.listUserBookings)
 
 	mux.HandleFunc("POST /hotels", s.createHotel)
+	mux.HandleFunc("GET /hotels", s.searchHotels)
 	mux.HandleFunc("GET /hotels/{id}", s.getHotel)
 	mux.HandleFunc("PATCH /hotels/{id}", s.updateHotel)
 	mux.HandleFunc("DELETE /hotels/{id}", s.deleteHotel)
@@ -156,7 +159,7 @@ func respond(w http.ResponseWriter, okStatus int, v any, err error, fkStatus int
 }
 
 // deleteRow выполняет DELETE и возвращает 204 или 404, если ничего не удалено.
-func (s *Server) deleteRow(w http.ResponseWriter, r *http.Request, query string, args ...any) {
+func (s *Server) deleteRow(w http.ResponseWriter, r *http.Request, query string, invalidateHotelSearch bool, args ...any) {
 	tag, err := s.db.Exec(r.Context(), query, args...)
 	if err != nil {
 		handleDBError(w, err, http.StatusConflict)
@@ -165,6 +168,9 @@ func (s *Server) deleteRow(w http.ResponseWriter, r *http.Request, query string,
 	if tag.RowsAffected() == 0 {
 		writeError(w, http.StatusNotFound, "не найдено")
 		return
+	}
+	if invalidateHotelSearch {
+		s.invalidateHotelSearch(r.Context())
 	}
 	w.WriteHeader(http.StatusNoContent)
 }

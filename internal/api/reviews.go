@@ -49,6 +49,9 @@ func (s *Server) createReview(w http.ResponseWriter, r *http.Request) {
 		`INSERT INTO reviews (hotel_id, user_id, rating, text) VALUES ($1, $2, $3, COALESCE($4, ''))
 		 RETURNING `+reviewCols,
 		*in.HotelID, *in.UserID, *in.Rating, in.Text))
+	if err == nil {
+		s.invalidateHotelSearch(r.Context())
+	}
 	respond(w, http.StatusCreated, v, err, http.StatusBadRequest)
 }
 
@@ -74,6 +77,9 @@ func (s *Server) updateReview(w http.ResponseWriter, r *http.Request) {
 		`UPDATE reviews SET rating = COALESCE($2, rating), text = COALESCE($3, text)
 		 WHERE id = $1 RETURNING `+reviewCols,
 		id, in.Rating, in.Text))
+	if err == nil {
+		s.invalidateHotelSearch(r.Context())
+	}
 	respond(w, http.StatusOK, v, err, http.StatusBadRequest)
 }
 
@@ -82,5 +88,5 @@ func (s *Server) deleteReview(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	s.deleteRow(w, r, `DELETE FROM reviews WHERE id = $1`, id)
+	s.deleteRow(w, r, `DELETE FROM reviews WHERE id = $1`, true, id)
 }

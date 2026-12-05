@@ -51,6 +51,9 @@ func (s *Server) createHotel(w http.ResponseWriter, r *http.Request) {
 			VALUES ($1, $2, $3, COALESCE($4, '')) RETURNING *
 		) SELECT `+hotelCols+` FROM h`,
 		*in.Name, *in.City, *in.Address, in.Description))
+	if err == nil {
+		s.invalidateHotelSearch(r.Context())
+	}
 	respond(w, http.StatusCreated, h, err, http.StatusBadRequest)
 }
 
@@ -105,6 +108,9 @@ func (s *Server) updateHotel(w http.ResponseWriter, r *http.Request) {
 			WHERE id = $1 RETURNING *
 		) SELECT `+hotelCols+` FROM h`,
 		id, in.Name, in.City, in.Address, in.Description))
+	if err == nil {
+		s.invalidateHotelSearch(r.Context())
+	}
 	respond(w, http.StatusOK, h, err, http.StatusBadRequest)
 }
 
@@ -113,5 +119,5 @@ func (s *Server) deleteHotel(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	s.deleteRow(w, r, `DELETE FROM hotels WHERE id = $1`, id)
+	s.deleteRow(w, r, `DELETE FROM hotels WHERE id = $1`, true, id)
 }

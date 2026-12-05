@@ -53,6 +53,9 @@ func (s *Server) createRoomType(w http.ResponseWriter, r *http.Request) {
 		`INSERT INTO room_types (hotel_id, name, description, capacity, total_count)
 		 VALUES ($1, $2, COALESCE($3, ''), $4, $5) RETURNING `+roomTypeCols,
 		*in.HotelID, *in.Name, in.Description, *in.Capacity, *in.TotalCount))
+	if err == nil {
+		s.invalidateHotelSearch(r.Context())
+	}
 	respond(w, http.StatusCreated, t, err, http.StatusBadRequest)
 }
 
@@ -82,6 +85,9 @@ func (s *Server) updateRoomType(w http.ResponseWriter, r *http.Request) {
 			total_count = COALESCE($5, total_count)
 		 WHERE id = $1 RETURNING `+roomTypeCols,
 		id, in.Name, in.Description, in.Capacity, in.TotalCount))
+	if err == nil {
+		s.invalidateHotelSearch(r.Context())
+	}
 	respond(w, http.StatusOK, t, err, http.StatusBadRequest)
 }
 
@@ -90,5 +96,5 @@ func (s *Server) deleteRoomType(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	s.deleteRow(w, r, `DELETE FROM room_types WHERE id = $1`, id)
+	s.deleteRow(w, r, `DELETE FROM room_types WHERE id = $1`, true, id)
 }
