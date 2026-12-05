@@ -51,6 +51,9 @@ func (s *Server) createRoomTypeDay(w http.ResponseWriter, r *http.Request) {
 		`INSERT INTO room_type_days (room_type_id, day, price, available_count)
 		 VALUES ($1, $2::text::date, $3, $4) RETURNING `+roomTypeDayCols,
 		*in.RoomTypeID, *in.Day, *in.Price, *in.AvailableCount))
+	if err == nil {
+		s.invalidateHotelSearch(r.Context())
+	}
 	respond(w, http.StatusCreated, d, err, http.StatusBadRequest)
 }
 
@@ -85,6 +88,9 @@ func (s *Server) updateRoomTypeDay(w http.ResponseWriter, r *http.Request) {
 		`UPDATE room_type_days SET price = COALESCE($3, price), available_count = COALESCE($4, available_count)
 		 WHERE room_type_id = $1 AND day = $2::text::date RETURNING `+roomTypeDayCols,
 		id, day, in.Price, in.AvailableCount))
+	if err == nil {
+		s.invalidateHotelSearch(r.Context())
+	}
 	respond(w, http.StatusOK, d, err, http.StatusBadRequest)
 }
 
@@ -97,5 +103,5 @@ func (s *Server) deleteRoomTypeDay(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	s.deleteRow(w, r, `DELETE FROM room_type_days WHERE room_type_id = $1 AND day = $2::text::date`, id, day)
+	s.deleteRow(w, r, `DELETE FROM room_type_days WHERE room_type_id = $1 AND day = $2::text::date`, true, id, day)
 }

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/redis/go-redis/v9"
 
 	"hotelbooking/internal/api"
 	"hotelbooking/migrations"
@@ -30,6 +31,7 @@ func main() {
 
 	fs := flag.NewFlagSet(cmd, flag.ExitOnError)
 	dsn := fs.String("db-dsn", os.Getenv("DATABASE_URL"), "строка подключения к PostgreSQL (или переменная окружения DATABASE_URL)")
+	redisURL := fs.String("redis-url", envOr("REDIS_URL", "redis://localhost:6379/0"), "строка подключения к Redis (или переменная окружения REDIS_URL)")
 	addr := fs.String("addr", envOr("ADDR", ":8080"), "адрес HTTP-сервера (или переменная окружения ADDR)")
 	fs.Parse(args)
 
@@ -56,7 +58,17 @@ func main() {
 		}
 		log.Println("миграции применены")
 	case "serve":
-		srv := &http.Server{Addr: *addr, Handler: api.New(pool).Routes()}
+		redisOptions, err := redis.ParseURL(*redisURL)
+		if err != nil {
+			log.Fatalf("строка подключения к Redis: %v", err)
+		}
+		cache := redis.NewClient(redisOptions)
+		defer cache.Close()
+		if err := cache.Ping(ctx).Err(); err != nil {
+			log.Fatalf("Redis недоступен: %v", err)
+		}
+
+		srv := &http.Server{Addr: *addr, Handler: api.New(pool, cache).Routes()}
 		go func() {
 			<-ctx.Done()
 			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
