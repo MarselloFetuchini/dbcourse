@@ -54,7 +54,7 @@ erDiagram
 | `booking_items` | состав брони: вид номера, количество, итоговая цена |
 
 Типы: идентификаторы `BIGINT GENERATED ALWAYS AS IDENTITY`, текст `TEXT`, даты `DATE`, время создания `TIMESTAMPTZ`, цены `NUMERIC(10,2)` (не `float`, чтобы не копились ошибки округления), оценка `SMALLINT` с `CHECK (1..5)`.
-Индексы: `hotels(lower(city))`, `hotels(lower(name))`, `room_type_days(day)`, `reviews(hotel_id)`, `bookings(user_id)`.
+Индексы: `hotels(lower(city))`, `hotels(lower(name))`, GIN `pg_trgm` для нечёткого поиска по `lower(name)` и `lower(city)`, `room_type_days(day)`, `reviews(hotel_id)`, `bookings(user_id)`.
 
 ### Как обеспечена консистентность бронирования
 
@@ -97,6 +97,7 @@ POST   /hotels                      -> Hotel    { "name", "city", "address", "de
 GET    /hotels/{id}                 -> Hotel (карточка: name, city, address, description, avg_rating, room_types[])
 PATCH  /hotels/{id}                 -> Hotel    { любые из "name", "city", "address", "description" }
 DELETE /hotels/{id}                 -> 204
+GET    /hotels?name=&city=&min_rating=&max_rating=&max_price= -> Hotel[] (поиск)
 
 POST   /room-types                  -> RoomType { "hotel_id", "name", "capacity", "total_count", "description"? }
 GET    /room-types/{id}             -> RoomType
@@ -128,14 +129,21 @@ GET    /health                      -> {"status": "ok"}
 Спроектировано, пока не реализовано:
 
 ```
-GET /hotels?name=&city=&min_rating=&check_in=&check_out=&max_price=   -> Hotel[]            (поиск отелей)
 GET /hotels/{id}/availability?check_in=&check_out=                    -> [{room_type_id, available, price}]
 GET /room-types/search?name=&check_in=&check_out=                     -> RoomType[]          (опционально)
 ```
 
+### Поиск отелей
+
+`GET /hotels` принимает любое сочетание параметров `name`, `city`, `min_rating`, `max_rating` и `max_price`. Название и город ищутся нечётко через PostgreSQL `pg_trgm` (порог сходства по умолчанию — 0.3); границы рейтинга включительные и применяются к средней оценке отеля. `max_price` — максимальная цена за день: отель возвращается, если минимальный дневной тариф среди заведённых `room_type_days` не превышает этот предел. Даты и фактическая доступность пока не учитываются; тариф возвращается в поле `cheapest_price_per_day`. Неверные, повторные и неизвестные query-параметры дают `400`.
+
+### Redis: Cache-Aside
+
+Кэшируются результаты `GET /hotels` отдельно для каждого набора фильтров: это частый read-запрос, тогда как изменения отелей, отзывов и тарифов происходят реже. При промахе запрос выполняется в PostgreSQL, результат помещается в Redis на 30 секунд. После изменения отеля, отзыва, вида номера или дневного тарифа увеличивается версия кэша; старые ключи перестают использоваться и удаляются по TTL. При временной недоступности Redis после запуска поиск продолжает работать через PostgreSQL, а ошибка кэша записывается в лог. `INCR` атомарен, здесь нет составной операции чтения-и-записи, поэтому Redis-транзакция и `WATCH` не требуются.
+
 ## Для запуска проекта нужно
 
-Нужны Go 1.22+ и PostgreSQL (для разработки можно поднять его в Docker: `docker compose up -d`).
+Нужны Go 1.22+, PostgreSQL и Redis. Для разработки обе БД можно поднять в Docker: `docker compose up -d`.
 
 1. Скачать зависимости: `go mod tidy`.
 2. Применить миграции на свою локальную БД. Либо через make (в Makefile поменять `DATABASE` на путь к вашей БД, затем `make dbu`), либо напрямую:
@@ -150,7 +158,7 @@ GET /room-types/search?name=&check_in=&check_out=                     -> RoomTyp
    go run ./cmd/api serve -db-dsn="postgres://user:password@localhost:5432/dbname?sslmode=disable"
    ```
 
-Вместо флага `-db-dsn` можно задать переменную окружения `DATABASE_URL`. Проверка: `curl localhost:8080/health`.
+Для другого адреса Redis используйте флаг `-redis-url` или переменную окружения `REDIS_URL` (по умолчанию `redis://localhost:6379/0`). Вместо флага `-db-dsn` можно задать переменную окружения `DATABASE_URL`. Проверка: `curl localhost:8080/health`.
 
 Пример сценария:
 
