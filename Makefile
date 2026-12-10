@@ -3,8 +3,8 @@ DATABASE ?= postgres://hotel:hotel@localhost:5432/hotel?sslmode=disable
 
 .PHONY: up dbu run
 
-up: ## поднять PostgreSQL в Docker
-	docker compose up -d
+up: ## поднять стек PostgreSQL, Redis, Kafka и приложения в Docker
+	docker compose up --build -d
 
 dbu: ## применить миграции
 	go run ./cmd/api migrate -db-dsn="$(DATABASE)"

@@ -45,11 +45,11 @@ erDiagram
 
 | Таблица | Назначение |
 |---|---|
-| `users` | пользователи (имя, email, телефон) |
-| `hotels` | отели (название, город, адрес, описание) |
-| `room_types` | виды номеров отеля, вместимость и общее число номеров |
-| `room_type_days` | цена и число свободных номеров вида на каждый день, PK `(room_type_id, day)` |
-| `reviews` | оценки отелей (1-5) |
+| `users` | пользователи (имя, email, телефон, версия записи) |
+| `hotels` | отели (название, город, адрес, описание, версия записи) |
+| `room_types` | виды номеров отеля, вместимость, общее число номеров и версия записи |
+| `room_type_days` | цена и число свободных номеров вида на каждый день, версия записи, PK `(room_type_id, day)` |
+| `reviews` | оценки отелей (1-5, версия записи) |
 | `bookings` | брони (даты, статус `active`/`cancelled`) |
 | `booking_items` | состав брони: вид номера, количество, итоговая цена |
 
@@ -82,56 +82,57 @@ WHERE room_type_id = ... AND day >= check_in AND day < check_out AND available_c
 ## REST API
 
 Формат: JSON, даты `YYYY-MM-DD`. Ошибки: `{"error": "описание"}`.
-Коды: `400` - неверный формат запроса, `404` - запись не найдена, `409` - конфликт (нет свободных номеров, дубликат, на запись есть ссылки), `500` - прочие ошибки.
-
-Реализовано (CRUD):
+Коды: `400` - неверный формат запроса, `404` - запись не найдена, `409` - конфликт (нет свободных номеров, устаревшая версия, дубликат), `500` - прочие ошибки.
 
 ```
-POST   /users                       -> User     { "name", "email", "phone"? }
+POST   /users                       -> User (admin)
 GET    /users/{id}                  -> User
-PATCH  /users/{id}                  -> User     { любые из "name", "email", "phone" }
-DELETE /users/{id}                  -> 204
+PATCH  /users/{id}                  -> User { "version", любые из "name", "email", "phone" } (admin)
+DELETE /users/{id}?version=N        -> 204 (admin)
 GET    /users/{id}/bookings         -> Booking[]
 
-POST   /hotels                      -> Hotel    { "name", "city", "address", "description"? }
-GET    /hotels/{id}                 -> Hotel (карточка: name, city, address, description, avg_rating, room_types[])
-PATCH  /hotels/{id}                 -> Hotel    { любые из "name", "city", "address", "description" }
-DELETE /hotels/{id}                 -> 204
+POST   /hotels                      -> Hotel (admin)
+GET    /hotels/{id}                 -> Hotel card with room_types[]
+GET    /hotels/{id}/availability?date=YYYY-MM-DD -> RoomTypeAvailability[]
+PATCH  /hotels/{id}                 -> Hotel { "version", любые из "name", "city", "address", "description" } (admin)
+DELETE /hotels/{id}?version=N       -> 204 (admin)
 GET    /hotels?name=&city=&min_rating=&max_rating=&max_price= -> Hotel[] (поиск)
 
-POST   /room-types                  -> RoomType { "hotel_id", "name", "capacity", "total_count", "description"? }
+POST   /room-types                  -> RoomType (admin)
 GET    /room-types/{id}             -> RoomType
-PATCH  /room-types/{id}             -> RoomType { любые из "name", "description", "capacity", "total_count" }
-DELETE /room-types/{id}             -> 204
+PATCH  /room-types/{id}             -> RoomType { "version", любые из "name", "description", "capacity", "total_count" } (admin)
+DELETE /room-types/{id}?version=N   -> 204 (admin)
 
-POST   /room-type-days              -> RoomTypeDay { "room_type_id", "day", "price", "available_count" }
+POST   /room-type-days              -> RoomTypeDay (admin)
 GET    /room-type-days/{room_type_id}/{day}   -> RoomTypeDay
-PATCH  /room-type-days/{room_type_id}/{day}   -> RoomTypeDay { любые из "price", "available_count" }
-DELETE /room-type-days/{room_type_id}/{day}   -> 204
+PATCH  /room-type-days/{room_type_id}/{day}   -> RoomTypeDay { "version", любые из "price", "available_count" } (admin)
+DELETE /room-type-days/{room_type_id}/{day}?version=N -> 204 (admin)
 
-POST   /reviews                     -> Review   { "hotel_id", "user_id", "rating" (1-5), "text"? }
+POST   /reviews                     -> Review (admin)
 GET    /reviews/{id}                -> Review
-PATCH  /reviews/{id}                -> Review   { любые из "rating", "text" }
-DELETE /reviews/{id}                -> 204
+PATCH  /reviews/{id}                -> Review { "version", любые из "rating", "text" } (admin)
+DELETE /reviews/{id}?version=N      -> 204 (admin)
 
-POST   /bookings                    -> Booking  { "user_id", "check_in", "check_out", "items": [{ "room_type_id", "quantity" }] }
+POST   /bookings                    -> Booking { "user_id", "check_in", "check_out", "items": [{ "room_type_id", "quantity" }] }
 GET    /bookings/{id}               -> Booking
-PATCH  /bookings/{id}               -> Booking  { "status": "cancelled" }   (отмена, номера возвращаются в продажу)
-DELETE /bookings/{id}               -> 204      (удаляет бронь; активная сначала возвращает номера)
-
+PATCH  /bookings/{id}               -> Booking { "status": "cancelled" }
+DELETE /bookings/{id}               -> 204 (совместимый alias отмены; бронь остаётся в БД)
 GET    /health                      -> {"status": "ok"}
 ```
 
-Ночи брони: от `check_in` включительно до `check_out` не включая. Если на какую-то ночь номеров не хватает, возвращается `409` и ничего не бронируется.
+Для административных изменяющих запросов передавайте `Authorization: Bearer <ADMIN_TOKEN>`. У сущностей `users`, `hotels`, `room_types`, `room_type_days` и `reviews` поле `version` начинается с `1`. PATCH должен включать версию, полученную при чтении; успешное изменение увеличивает её. Устаревшая версия возвращает `409`. DELETE принимает ожидаемую версию в query-параметре `?version=N`. PATCH частичный: поля, которых нет в JSON, остаются без изменений.
+
+Ночи брони: от `check_in` включительно до `check_out` не включая. Если на какую-то ночь номеров не хватает, возвращается `409` и ничего не бронируется. Отмена сохраняет бронь со статусом `cancelled`; вернуть инвентарь можно только один раз, в той же транзакции.
 
 `Booking`: `{"id", "user_id", "check_in", "check_out", "status": "active|cancelled", "created_at", "items": [{"room_type_id", "quantity", "total_price"}], "total_price"}`
 
-Спроектировано, пока не реализовано:
+Доступность на дату возвращает количество из дневного инвентаря, если строка существует, или `total_count` в противном случае. Цена берётся с этой даты или ближайшего настроенного дня; если тарифов ещё нет, `price: null`, а бронирование не принимается. При бронировании отсутствующие дневные строки создаются транзакционно на основе ближайшего заданного тарифа и полного инвентаря. Таким образом, неизвестный тариф не подменяется выдуманной ценой.
 
-```
-GET /hotels/{id}/availability?check_in=&check_out=                    -> [{room_type_id, available, price}]
-GET /room-types/search?name=&check_in=&check_out=                     -> RoomType[]          (опционально)
-```
+### Kafka и уведомления
+
+Создание и отмена брони записывают событие в `booking_outbox` в той же PostgreSQL-транзакции, что и изменение брони/инвентаря. API-процесс публикует ожидающие события в `booking-events`; при недоступности Kafka запись остаётся в outbox и повторяется. Публикация имеет семантику at-least-once: если процесс аварийно завершится после отправки, но до отметки outbox, consumer может увидеть дубликат. Отдельный `cmd/notification` читает Kafka и логирует сформированный текст email; реальная отправка не выполняется.
+
+`docker compose up --build -d` запускает PostgreSQL, Redis, Kafka, миграции, API и notification service. Перед запуском задайте `ADMIN_TOKEN` (например, сгенерированный `openssl rand -hex 32`). Kafka доступна на хосте как `localhost:9092`; контейнеры используют `kafka:19092`.
 
 ### Поиск отелей
 
@@ -143,7 +144,9 @@ GET /room-types/search?name=&check_in=&check_out=                     -> RoomTyp
 
 ## Для запуска проекта нужно
 
-Нужны Go 1.22+, PostgreSQL и Redis. Для разработки обе БД можно поднять в Docker: `docker compose up -d`.
+Для контейнерного запуска нужны Docker Compose и `ADMIN_TOKEN`. Выполните `docker compose up --build -d` — команда поднимет PostgreSQL, Redis, Kafka, применит миграции и запустит API вместе с notification service. Создайте токен, например `openssl rand -hex 32`, и задайте его в окружении перед командой. API доступно на `localhost:8080`, Kafka — на `localhost:9092`.
+
+Для локального запуска нужны Go 1.22+, PostgreSQL, Redis и Kafka. Выполните шаги:
 
 1. Скачать зависимости: `go mod tidy`.
 2. Применить миграции на свою локальную БД. Либо через make (в Makefile поменять `DATABASE` на путь к вашей БД, затем `make dbu`), либо напрямую:
@@ -152,22 +155,22 @@ GET /room-types/search?name=&check_in=&check_out=                     -> RoomTyp
    go run ./cmd/api migrate -db-dsn="postgres://user:password@localhost:5432/dbname?sslmode=disable"
    ```
 
-3. Запустить сервер (по умолчанию порт `:8080`, меняется флагом `-addr`):
+3. Задайте `ADMIN_TOKEN`, `KAFKA_BROKERS` (по умолчанию `localhost:9092`) и `KAFKA_TOPIC` (по умолчанию `booking-events`), затем запустите API (по умолчанию порт `:8080`, меняется флагом `-addr`):
 
    ```
    go run ./cmd/api serve -db-dsn="postgres://user:password@localhost:5432/dbname?sslmode=disable"
    ```
 
-Для другого адреса Redis используйте флаг `-redis-url` или переменную окружения `REDIS_URL` (по умолчанию `redis://localhost:6379/0`). Вместо флага `-db-dsn` можно задать переменную окружения `DATABASE_URL`. Проверка: `curl localhost:8080/health`.
+В отдельном терминале запустите consumer: `go run ./cmd/notification`. Для другого адреса Redis используйте флаг `-redis-url` или переменную окружения `REDIS_URL` (по умолчанию `redis://localhost:6379/0`). Вместо флага `-db-dsn` можно задать переменную окружения `DATABASE_URL`. Проверка: `curl localhost:8080/health`.
 
 Пример сценария:
 
 ```
-curl -X POST localhost:8080/users  -d '{"name":"Anna","email":"anna@example.com"}'
-curl -X POST localhost:8080/hotels -d '{"name":"Grand","city":"Moscow","address":"Tverskaya 1"}'
-curl -X POST localhost:8080/room-types -d '{"hotel_id":1,"name":"Standard","capacity":2,"total_count":10}'
-curl -X POST localhost:8080/room-type-days -d '{"room_type_id":1,"day":"2026-12-01","price":5000,"available_count":10}'
-curl -X POST localhost:8080/room-type-days -d '{"room_type_id":1,"day":"2026-12-02","price":5200,"available_count":10}'
+curl -X POST localhost:8080/users  -H "Authorization: Bearer $ADMIN_TOKEN" -d '{"name":"Anna","email":"anna@example.com"}'
+curl -X POST localhost:8080/hotels -H "Authorization: Bearer $ADMIN_TOKEN" -d '{"name":"Grand","city":"Moscow","address":"Tverskaya 1"}'
+curl -X POST localhost:8080/room-types -H "Authorization: Bearer $ADMIN_TOKEN" -d '{"hotel_id":1,"name":"Standard","capacity":2,"total_count":10}'
+curl -X POST localhost:8080/room-type-days -H "Authorization: Bearer $ADMIN_TOKEN" -d '{"room_type_id":1,"day":"2026-12-01","price":5000,"available_count":10}'
+curl -X GET 'localhost:8080/hotels/1/availability?date=2026-12-01'
 curl -X POST localhost:8080/bookings -d '{"user_id":1,"check_in":"2026-12-01","check_out":"2026-12-03","items":[{"room_type_id":1,"quantity":2}]}'
 curl localhost:8080/users/1/bookings
 curl -X PATCH localhost:8080/bookings/1 -d '{"status":"cancelled"}'

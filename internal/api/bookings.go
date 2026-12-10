@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"math"
 	"net/http"
@@ -9,6 +10,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"hotelbooking/internal/events"
 )
 
 type BookingItem struct {
@@ -58,13 +61,13 @@ type querier interface {
 const reserveSQL = `
 WITH upd AS (
 	UPDATE room_type_days
-	SET available_count = available_count - $2
+	SET available_count = available_count - $2, version = version + 1
 	WHERE room_type_id = $1
 	  AND day >= $3::text::date AND day < $4::text::date
 	  AND available_count >= $2
 	RETURNING price
 )
-SELECT count(*), COALESCE(sum(price), 0)::float8 FROM upd`
+SELECT count(*), (COALESCE(sum(price), 0) * $2)::float8 FROM upd`
 
 func loadBooking(ctx context.Context, q querier, id int64) (Booking, error) {
 	var b Booking
@@ -134,6 +137,26 @@ func (s *Server) createBooking(w http.ResponseWriter, r *http.Request) {
 	}
 
 	for _, it := range in.Items {
+		// Для отсутствующих дат берём ближайший заданный тариф и полный инвентарь.
+		// Вставка внутри транзакции позволяет конкурентным запросам использовать общие строки.
+		_, err = tx.Exec(ctx, `
+			INSERT INTO room_type_days (room_type_id, day, price, available_count)
+			SELECT rt.id, dates.day::date, rate.price, rt.total_count
+			FROM room_types rt
+			CROSS JOIN generate_series($2::date, $3::date - 1, interval '1 day') AS dates(day)
+			CROSS JOIN LATERAL (
+				SELECT rtd.price
+				FROM room_type_days rtd
+				WHERE rtd.room_type_id = rt.id
+				ORDER BY abs(rtd.day - dates.day::date), rtd.day DESC
+				LIMIT 1
+			) rate
+			WHERE rt.id = $1
+			ON CONFLICT (room_type_id, day) DO NOTHING`, it.RoomTypeID, in.CheckIn, in.CheckOut)
+		if err != nil {
+			handleDBError(w, err, http.StatusBadRequest)
+			return
+		}
 		var changed int
 		var total float64
 		err = tx.QueryRow(ctx, reserveSQL, it.RoomTypeID, it.Quantity, in.CheckIn, in.CheckOut).Scan(&changed, &total)
@@ -155,13 +178,67 @@ func (s *Server) createBooking(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if err := enqueueBookingNotification(ctx, tx, bookingID, "booking.created"); err != nil {
+		handleDBError(w, err, http.StatusBadRequest)
+		return
+	}
 	if err := tx.Commit(ctx); err != nil {
 		handleDBError(w, err, http.StatusBadRequest)
 		return
 	}
-
 	b, err := loadBooking(ctx, s.db, bookingID)
 	respond(w, http.StatusCreated, b, err, http.StatusBadRequest)
+}
+
+func enqueueBookingNotification(ctx context.Context, tx pgx.Tx, bookingID int64, eventType string) error {
+	event := events.BookingNotification{
+		Type:          eventType,
+		BookingID:     bookingID,
+		PaymentMethod: "cash_on_arrival",
+		Items:         make([]events.BookingNotificationItem, 0),
+	}
+	err := tx.QueryRow(ctx, `
+			SELECT u.name, u.email, b.check_in::text, b.check_out::text
+			FROM bookings b JOIN users u ON u.id = b.user_id
+			WHERE b.id = $1`, bookingID).
+		Scan(&event.RecipientName, &event.Recipient, &event.CheckIn, &event.CheckOut)
+	if err != nil {
+		return fmt.Errorf("load booking notification recipient: %w", err)
+	}
+	rows, err := tx.Query(ctx, `
+			SELECT h.name, rt.name, bi.quantity, bi.total_price::float8
+			FROM booking_items bi
+			JOIN room_types rt ON rt.id = bi.room_type_id
+			JOIN hotels h ON h.id = rt.hotel_id
+			WHERE bi.booking_id = $1
+			ORDER BY rt.id`, bookingID)
+	if err != nil {
+		return fmt.Errorf("load booking notification items: %w", err)
+	}
+	for rows.Next() {
+		var item events.BookingNotificationItem
+		if err := rows.Scan(&item.HotelName, &item.RoomTypeName, &item.Quantity, &item.TotalPrice); err != nil {
+			rows.Close()
+			return fmt.Errorf("scan booking notification item: %w", err)
+		}
+		event.Items = append(event.Items, item)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return fmt.Errorf("read booking notification items: %w", err)
+	}
+	rows.Close()
+	payload, err := json.Marshal(event)
+	if err != nil {
+		return fmt.Errorf("encode booking notification: %w", err)
+	}
+	_, err = tx.Exec(ctx, `
+			INSERT INTO booking_outbox (event_key, event_type, payload)
+			VALUES ($1, $2, $3::jsonb)`, fmt.Sprint(bookingID), eventType, payload)
+	if err != nil {
+		return fmt.Errorf("store booking notification: %w", err)
+	}
+	return nil
 }
 
 func (s *Server) getBooking(w http.ResponseWriter, r *http.Request) {
@@ -250,12 +327,18 @@ func restoreInventory(ctx context.Context, tx pgx.Tx, bookingID int64, checkIn, 
 		return err
 	}
 	for _, it := range items {
-		_, err := tx.Exec(ctx,
-			`UPDATE room_type_days SET available_count = available_count + $2
+		tag, err := tx.Exec(ctx,
+			`UPDATE room_type_days SET available_count = available_count + $2, version = version + 1
 			 WHERE room_type_id = $1 AND day >= $3::text::date AND day < $4::text::date`,
 			it.RoomTypeID, it.Quantity, checkIn, checkOut)
 		if err != nil {
 			return err
+		}
+		checkInDate, _ := parseDate(checkIn)
+		checkOutDate, _ := parseDate(checkOut)
+		nights := int(checkOutDate.Sub(checkInDate).Hours() / 24)
+		if int(tag.RowsAffected()) != nights {
+			return fmt.Errorf("inventory day rows missing for room type %d", it.RoomTypeID)
 		}
 	}
 	return nil
@@ -276,67 +359,45 @@ func (s *Server) updateBooking(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ctx := r.Context()
+	b, err := s.cancelBooking(r.Context(), id)
+	respond(w, http.StatusOK, b, err, http.StatusBadRequest)
+}
+
+func (s *Server) cancelBooking(ctx context.Context, id int64) (Booking, error) {
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
-		handleDBError(w, err, http.StatusBadRequest)
-		return
+		return Booking{}, err
 	}
 	defer tx.Rollback(ctx)
 
 	status, checkIn, checkOut, err := lockBooking(ctx, tx, id)
 	if err != nil {
-		handleDBError(w, err, http.StatusBadRequest)
-		return
+		return Booking{}, err
 	}
-	if status == "active" { // повторная отмена ничего не меняет
+	if status == "active" {
 		if err := restoreInventory(ctx, tx, id, checkIn, checkOut); err != nil {
-			handleDBError(w, err, http.StatusBadRequest)
-			return
+			return Booking{}, err
 		}
 		if _, err := tx.Exec(ctx, `UPDATE bookings SET status = 'cancelled' WHERE id = $1`, id); err != nil {
-			handleDBError(w, err, http.StatusBadRequest)
-			return
+			return Booking{}, err
+		}
+		if err := enqueueBookingNotification(ctx, tx, id, "booking.cancelled"); err != nil {
+			return Booking{}, err
 		}
 	}
 	if err := tx.Commit(ctx); err != nil {
-		handleDBError(w, err, http.StatusBadRequest)
-		return
+		return Booking{}, err
 	}
-	b, err := loadBooking(ctx, s.db, id)
-	respond(w, http.StatusOK, b, err, http.StatusBadRequest)
+	return loadBooking(ctx, s.db, id)
 }
 
-// DELETE /bookings/{id} удаляет бронь целиком; если она была активной, номера возвращаются в продажу.
+// DELETE remains as a compatibility alias for cancellation; booking history is retained.
 func (s *Server) deleteBooking(w http.ResponseWriter, r *http.Request) {
 	id, ok := pathInt(w, r, "id")
 	if !ok {
 		return
 	}
-	ctx := r.Context()
-	tx, err := s.db.Begin(ctx)
-	if err != nil {
-		handleDBError(w, err, http.StatusConflict)
-		return
-	}
-	defer tx.Rollback(ctx)
-
-	status, checkIn, checkOut, err := lockBooking(ctx, tx, id)
-	if err != nil {
-		handleDBError(w, err, http.StatusConflict)
-		return
-	}
-	if status == "active" {
-		if err := restoreInventory(ctx, tx, id, checkIn, checkOut); err != nil {
-			handleDBError(w, err, http.StatusConflict)
-			return
-		}
-	}
-	if _, err := tx.Exec(ctx, `DELETE FROM bookings WHERE id = $1`, id); err != nil {
-		handleDBError(w, err, http.StatusConflict)
-		return
-	}
-	if err := tx.Commit(ctx); err != nil {
+	if _, err := s.cancelBooking(r.Context(), id); err != nil {
 		handleDBError(w, err, http.StatusConflict)
 		return
 	}

@@ -8,6 +8,7 @@ import (
 
 type RoomType struct {
 	ID          int64  `json:"id"`
+	Version     int64  `json:"version"`
 	HotelID     int64  `json:"hotel_id"`
 	Name        string `json:"name"`
 	Description string `json:"description"`
@@ -26,17 +27,18 @@ type roomTypeCreate struct {
 // hotel_id менять нельзя, поэтому в структуре для обновления его нет:
 // если клиент его пришлёт, получит 400 (неизвестное поле).
 type roomTypeUpdate struct {
+	Version     *int64  `json:"version"`
 	Name        *string `json:"name"`
 	Description *string `json:"description"`
 	Capacity    *int    `json:"capacity"`
 	TotalCount  *int    `json:"total_count"`
 }
 
-const roomTypeCols = `id, hotel_id, name, description, capacity, total_count`
+const roomTypeCols = `id, version, hotel_id, name, description, capacity, total_count`
 
 func scanRoomType(row pgx.Row) (RoomType, error) {
 	var t RoomType
-	err := row.Scan(&t.ID, &t.HotelID, &t.Name, &t.Description, &t.Capacity, &t.TotalCount)
+	err := row.Scan(&t.ID, &t.Version, &t.HotelID, &t.Name, &t.Description, &t.Capacity, &t.TotalCount)
 	return t, err
 }
 
@@ -77,18 +79,23 @@ func (s *Server) updateRoomType(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &in) {
 		return
 	}
+	if in.Version == nil || *in.Version <= 0 {
+		writeError(w, http.StatusBadRequest, "нужно передать положительное поле version")
+		return
+	}
 	t, err := scanRoomType(s.db.QueryRow(r.Context(),
 		`UPDATE room_types SET
-			name = COALESCE($2, name),
-			description = COALESCE($3, description),
-			capacity = COALESCE($4, capacity),
-			total_count = COALESCE($5, total_count)
-		 WHERE id = $1 RETURNING `+roomTypeCols,
-		id, in.Name, in.Description, in.Capacity, in.TotalCount))
+			name = COALESCE($3, name),
+			description = COALESCE($4, description),
+			capacity = COALESCE($5, capacity),
+			total_count = COALESCE($6, total_count),
+			version = version + 1
+		 WHERE id = $1 AND version = $2 RETURNING `+roomTypeCols,
+		id, *in.Version, in.Name, in.Description, in.Capacity, in.TotalCount))
 	if err == nil {
 		s.invalidateHotelSearch(r.Context())
 	}
-	respond(w, http.StatusOK, t, err, http.StatusBadRequest)
+	s.respondVersioned(w, r, http.StatusOK, t, err, `SELECT EXISTS (SELECT 1 FROM room_types WHERE id = $1)`, id)
 }
 
 func (s *Server) deleteRoomType(w http.ResponseWriter, r *http.Request) {
@@ -96,5 +103,6 @@ func (s *Server) deleteRoomType(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	s.deleteRow(w, r, `DELETE FROM room_types WHERE id = $1`, true, id)
+	s.deleteVersioned(w, r, `DELETE FROM room_types WHERE id = $1 AND version = $2`,
+		`SELECT EXISTS (SELECT 1 FROM room_types WHERE id = $1)`, true, id)
 }
