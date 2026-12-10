@@ -9,6 +9,7 @@ import (
 
 type User struct {
 	ID        int64     `json:"id"`
+	Version   int64     `json:"version"`
 	Name      string    `json:"name"`
 	Email     string    `json:"email"`
 	Phone     *string   `json:"phone"`
@@ -22,11 +23,18 @@ type userInput struct {
 	Phone *string `json:"phone"`
 }
 
-const userCols = `id, name, email, phone, created_at`
+type userUpdate struct {
+	Version *int64  `json:"version"`
+	Name    *string `json:"name"`
+	Email   *string `json:"email"`
+	Phone   *string `json:"phone"`
+}
+
+const userCols = `id, version, name, email, phone, created_at`
 
 func scanUser(row pgx.Row) (User, error) {
 	var u User
-	err := row.Scan(&u.ID, &u.Name, &u.Email, &u.Phone, &u.CreatedAt)
+	err := row.Scan(&u.ID, &u.Version, &u.Name, &u.Email, &u.Phone, &u.CreatedAt)
 	return u, err
 }
 
@@ -60,15 +68,20 @@ func (s *Server) updateUser(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	var in userInput
+	var in userUpdate
 	if !decodeJSON(w, r, &in) {
 		return
 	}
+	if in.Version == nil || *in.Version <= 0 {
+		writeError(w, http.StatusBadRequest, "нужно передать положительное поле version")
+		return
+	}
 	u, err := scanUser(s.db.QueryRow(r.Context(),
-		`UPDATE users SET name = COALESCE($2, name), email = COALESCE($3, email), phone = COALESCE($4, phone)
-		 WHERE id = $1 RETURNING `+userCols,
-		id, in.Name, in.Email, in.Phone))
-	respond(w, http.StatusOK, u, err, http.StatusBadRequest)
+		`UPDATE users SET name = COALESCE($3, name), email = COALESCE($4, email), phone = COALESCE($5, phone),
+		 version = version + 1
+		 WHERE id = $1 AND version = $2 RETURNING `+userCols,
+		id, *in.Version, in.Name, in.Email, in.Phone))
+	s.respondVersioned(w, r, http.StatusOK, u, err, `SELECT EXISTS (SELECT 1 FROM users WHERE id = $1)`, id)
 }
 
 func (s *Server) deleteUser(w http.ResponseWriter, r *http.Request) {
@@ -76,5 +89,6 @@ func (s *Server) deleteUser(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	s.deleteRow(w, r, `DELETE FROM users WHERE id = $1`, false, id)
+	s.deleteVersioned(w, r, `DELETE FROM users WHERE id = $1 AND version = $2`,
+		`SELECT EXISTS (SELECT 1 FROM users WHERE id = $1)`, false, id)
 }

@@ -2,6 +2,7 @@
 package api
 
 import (
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"log"
@@ -17,12 +18,13 @@ import (
 )
 
 type Server struct {
-	db    *pgxpool.Pool
-	redis *redis.Client
+	db         *pgxpool.Pool
+	redis      *redis.Client
+	adminToken string
 }
 
-func New(db *pgxpool.Pool, cache *redis.Client) *Server {
-	return &Server{db: db, redis: cache}
+func New(db *pgxpool.Pool, cache *redis.Client, adminToken string) *Server {
+	return &Server{db: db, redis: cache, adminToken: adminToken}
 }
 
 // Routes регистрирует все руты. Формат "МЕТОД /путь/{параметр}" поддерживается в Go 1.22+.
@@ -33,32 +35,33 @@ func (s *Server) Routes() http.Handler {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
 
-	mux.HandleFunc("POST /users", s.createUser)
+	mux.HandleFunc("POST /users", s.adminOnly(s.createUser))
 	mux.HandleFunc("GET /users/{id}", s.getUser)
-	mux.HandleFunc("PATCH /users/{id}", s.updateUser)
-	mux.HandleFunc("DELETE /users/{id}", s.deleteUser)
+	mux.HandleFunc("PATCH /users/{id}", s.adminOnly(s.updateUser))
+	mux.HandleFunc("DELETE /users/{id}", s.adminOnly(s.deleteUser))
 	mux.HandleFunc("GET /users/{id}/bookings", s.listUserBookings)
 
-	mux.HandleFunc("POST /hotels", s.createHotel)
+	mux.HandleFunc("POST /hotels", s.adminOnly(s.createHotel))
 	mux.HandleFunc("GET /hotels", s.searchHotels)
 	mux.HandleFunc("GET /hotels/{id}", s.getHotel)
-	mux.HandleFunc("PATCH /hotels/{id}", s.updateHotel)
-	mux.HandleFunc("DELETE /hotels/{id}", s.deleteHotel)
+	mux.HandleFunc("GET /hotels/{id}/availability", s.getHotelAvailability)
+	mux.HandleFunc("PATCH /hotels/{id}", s.adminOnly(s.updateHotel))
+	mux.HandleFunc("DELETE /hotels/{id}", s.adminOnly(s.deleteHotel))
 
-	mux.HandleFunc("POST /room-types", s.createRoomType)
+	mux.HandleFunc("POST /room-types", s.adminOnly(s.createRoomType))
 	mux.HandleFunc("GET /room-types/{id}", s.getRoomType)
-	mux.HandleFunc("PATCH /room-types/{id}", s.updateRoomType)
-	mux.HandleFunc("DELETE /room-types/{id}", s.deleteRoomType)
+	mux.HandleFunc("PATCH /room-types/{id}", s.adminOnly(s.updateRoomType))
+	mux.HandleFunc("DELETE /room-types/{id}", s.adminOnly(s.deleteRoomType))
 
-	mux.HandleFunc("POST /room-type-days", s.createRoomTypeDay)
+	mux.HandleFunc("POST /room-type-days", s.adminOnly(s.createRoomTypeDay))
 	mux.HandleFunc("GET /room-type-days/{room_type_id}/{day}", s.getRoomTypeDay)
-	mux.HandleFunc("PATCH /room-type-days/{room_type_id}/{day}", s.updateRoomTypeDay)
-	mux.HandleFunc("DELETE /room-type-days/{room_type_id}/{day}", s.deleteRoomTypeDay)
+	mux.HandleFunc("PATCH /room-type-days/{room_type_id}/{day}", s.adminOnly(s.updateRoomTypeDay))
+	mux.HandleFunc("DELETE /room-type-days/{room_type_id}/{day}", s.adminOnly(s.deleteRoomTypeDay))
 
-	mux.HandleFunc("POST /reviews", s.createReview)
+	mux.HandleFunc("POST /reviews", s.adminOnly(s.createReview))
 	mux.HandleFunc("GET /reviews/{id}", s.getReview)
-	mux.HandleFunc("PATCH /reviews/{id}", s.updateReview)
-	mux.HandleFunc("DELETE /reviews/{id}", s.deleteReview)
+	mux.HandleFunc("PATCH /reviews/{id}", s.adminOnly(s.updateReview))
+	mux.HandleFunc("DELETE /reviews/{id}", s.adminOnly(s.deleteReview))
 
 	mux.HandleFunc("POST /bookings", s.createBooking)
 	mux.HandleFunc("GET /bookings/{id}", s.getBooking)
@@ -66,6 +69,88 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("DELETE /bookings/{id}", s.deleteBooking)
 
 	return mux
+}
+
+func (s *Server) adminOnly(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if s.adminToken == "" {
+			writeError(w, http.StatusServiceUnavailable, "административный доступ не настроен")
+			return
+		}
+		const prefix = "Bearer "
+		header := r.Header.Get("Authorization")
+		if len(header) < len(prefix) || !strings.EqualFold(header[:len(prefix)], prefix) {
+			writeError(w, http.StatusUnauthorized, "требуется административный токен")
+			return
+		}
+		token := header[len(prefix):]
+		if subtle.ConstantTimeCompare([]byte(token), []byte(s.adminToken)) != 1 {
+			writeError(w, http.StatusUnauthorized, "неверный административный токен")
+			return
+		}
+		next(w, r)
+	}
+}
+
+func expectedVersion(r *http.Request) (int64, error) {
+	values := r.URL.Query()
+	versionValues, ok := values["version"]
+	if !ok || len(values) != 1 || len(versionValues) != 1 {
+		return 0, errors.New("нужно передать единственный query-параметр version")
+	}
+	version, err := strconv.ParseInt(versionValues[0], 10, 64)
+	if err != nil || version <= 0 {
+		return 0, errors.New("version должен быть положительным целым числом")
+	}
+	return version, nil
+}
+
+func (s *Server) respondVersioned(w http.ResponseWriter, r *http.Request, status int, value any, err error, existsQuery string, args ...any) {
+	if errors.Is(err, pgx.ErrNoRows) {
+		var exists bool
+		if checkErr := s.db.QueryRow(r.Context(), existsQuery, args...).Scan(&exists); checkErr != nil {
+			handleDBError(w, checkErr, http.StatusBadRequest)
+			return
+		}
+		if exists {
+			writeError(w, http.StatusConflict, "версия записи изменилась; перечитайте запись и повторите запрос")
+		} else {
+			writeError(w, http.StatusNotFound, "не найдено")
+		}
+		return
+	}
+	respond(w, status, value, err, http.StatusBadRequest)
+}
+
+func (s *Server) deleteVersioned(w http.ResponseWriter, r *http.Request, deleteQuery, existsQuery string, invalidateHotelSearch bool, args ...any) {
+	version, err := expectedVersion(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	args = append(args, version)
+	tag, err := s.db.Exec(r.Context(), deleteQuery, args...)
+	if err != nil {
+		handleDBError(w, err, http.StatusConflict)
+		return
+	}
+	if tag.RowsAffected() == 0 {
+		var exists bool
+		if err := s.db.QueryRow(r.Context(), existsQuery, args[:len(args)-1]...).Scan(&exists); err != nil {
+			handleDBError(w, err, http.StatusConflict)
+			return
+		}
+		if exists {
+			writeError(w, http.StatusConflict, "версия записи изменилась; перечитайте запись и повторите запрос")
+		} else {
+			writeError(w, http.StatusNotFound, "не найдено")
+		}
+		return
+	}
+	if invalidateHotelSearch {
+		s.invalidateHotelSearch(r.Context())
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 type errorResponse struct {
